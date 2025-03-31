@@ -30,15 +30,22 @@ class Nonlinear_MPC_Solver:
         self.init_problem()
 
     def init_problem(self):
+        self.opti = ca.Opti()
         
         # matrix containing all states over all time steps +1 (each column is a state vector)
-        X = ca.SX.sym('X', self.config.nx, self.config.N + 1)
+        self.X = self.opti.variable(self.config.nx, self.config.N + 1)
 
         # matrix containing all control actions over all time steps (each column is an action vector)
-        U = ca.SX.sym('U', self.config.nu, self.config.N)
+        self.U = self.opti.variable(self.config.nu, self.config.N)
+
+        # Vector for the initial state constraint
+        self.X0 = self.opti.parameter(self.config.nx)
 
         # coloumn vector for storing initial state and target state
-        Params = ca.SX.sym('Params', self.config.nx, self.config.N+1)
+        self.X_ref = self.opti.parameter(self.config.nx, self.config.N + 1)
+
+        # column vector for storing the parameters for each time step
+        self.P = self.opti.parameter(self.model.num_params, self.config.N + 1)
 
         # state weights matrix converted from config Qk
         Q = ca.diagcat(*np.diag(self.config.Q))
@@ -46,93 +53,76 @@ class Nonlinear_MPC_Solver:
         # controls weights matrix
         R = ca.diagcat(*np.diag(self.config.R))
 
-        states = ca.SX.sym('states', self.config.nx, 1)
-        controls = ca.SX.sym('controls', self.config.nu, 1)
-        
         # System dynamics function
-        f = self.model.f_casadi()
+        f = self.model.f_casadi_opti
 
-        cost_fn = 0  # cost function
-        g = X[:, 0] - Params[:, 0]  # x(0) = x0 constraint in the equation
-
+        cost_fn = 0  # cost function        
         # loop over all time steps
         for k in range(self.config.N):
-            st = X[:, k]
-            con = U[:, k]
+            current_state = self.X[:, k]
+            current_control = self.U[:, k]
+            current_reference = self.X_ref[:, k]
+            current_params = self.P[:, k]
 
             # state tracking cost + input cost
             cost_fn = cost_fn \
-                + (st - Params[:, k+1]).T @ Q @ (st - Params[:, k+1]) \
-                + con.T @ R @ con    
+                + (current_state - current_reference).T @ Q @ (current_state - current_reference) \
+                + current_control.T @ R @ current_control    
             
             # state dynamics constraint
-            st_next = X[:, k+1]
-            st_next_RK4 = self.discretizer(f, st, con, self.config.DT)
-            g = ca.vertcat(g, st_next - st_next_RK4)
+            next_state = self.X[:, k + 1]
+            st_next_RK4 = self.discretizer(f, current_state, current_control, current_params, self.config.DT)
+            self.opti.subject_to(next_state == st_next_RK4)
 
-        OPT_variables = ca.vertcat(
-            X.reshape((-1, 1)),   # Example: 3x11 ---> 33x1 where 3=states, 11=N+1
-            U.reshape((-1, 1))
-        )
-        nlp_prob = {
-            'f': cost_fn,
-            'x': OPT_variables,
-            'g': g,
-            'p': Params
-        }
+        # Minimize the cost function
+        self.opti.minimize(cost_fn)
 
-        # Solver initialization, this is the main solver for the NMPC problem which will be called at each time step
-        self.solver = ca.nlpsol('solver', 'ipopt', nlp_prob, self.ipopt_opts)
-        
-        # Lower and upper bounds for state and control variables
-        lbx = ca.vertcat(
-            ca.repmat(self.config.x_min, self.config.N + 1, 1),
-            ca.repmat(self.config.u_min, self.config.N, 1)
-        )
-        ubx = ca.vertcat(
-            ca.repmat(self.config.x_max, self.config.N + 1, 1),
-            ca.repmat(self.config.u_max, self.config.N, 1)
-        )
+        # State and input constraints
+        self.opti.subject_to(self.X[:, 0] == self.X0) # x(0) = x0
+        for k in range(self.config.N):
+            # state and input constraints
+            self.opti.subject_to(self.X[:, k] <= self.config.x_max)
+            self.opti.subject_to(self.X[:, k] >= self.config.x_min)
+            self.opti.subject_to(self.U[:, k] <= self.config.u_max)
+            self.opti.subject_to(self.U[:, k] >= self.config.u_min)
 
-        # lbg is all zeros
-        lbg = ca.vertcat(
-            ca.DM.zeros((self.config.nx*(self.config.N+1), 1)),
-        )
-        ubg = ca.vertcat(
-            ca.DM.zeros((self.config.nx*(self.config.N+1), 1)),
-        )
-
-        # store the arguments for the solver, these are updated at each time step
-        self.args = {
-            'lbg': lbg,  # constraints lower bound
-            'ubg': ubg,  # constraints upper bound
-            'lbx': lbx,
-            'ubx': ubx
-        }
-        self.U0 = ca.DM.zeros((self.config.nu, self.config.N))
-
+        self.opti.solver("ipopt", self.ipopt_opts)
+        self.opti.set_value(self.P, ca.repmat(self.model.parameters_vector_from_config(self.model.params), 1, self.config.N + 1))
         return
     
-    def solve(self, x0, xref):
-        self.args['p'] = ca.horzcat(
-            x0,    # current state
-            xref[:, 1:]  # reference states
-        )
-        # optimization variable current state
-        self.args['x0'] = ca.vertcat(
-            ca.reshape(ca.repmat(x0, 1, self.config.N+1), self.config.nx*(self.config.N+1), 1),
-            ca.reshape(self.U0, self.config.nu*self.config.N, 1)
-        )
-        sol = self.solver(
-            x0=self.args['x0'],
-            lbg=self.args['lbg'],
-            ubg=self.args['ubg'],
-            lbx=self.args['lbx'],
-            ubx=self.args['ubx'],
-            p=self.args['p']
-        )
+    def solve(self, x0, xref, p=None):
+        """"
+        Solve the NMPC problem using the current state and reference trajectory."
         
-        u_sol = ca.reshape(sol['x'][self.config.nx*(self.config.N+1):], self.config.nu, self.config.N)
-        x_sol = ca.reshape(sol['x'][:self.config.nx*(self.config.N+1)], self.config.nx, self.config.N+1)
+        Args:
+            x0 (np.ndarray): (nx,): Initial state of the system.
+            xref (np.ndarray): (nx, N+1): Reference trajectory for the system.
+            p (np.ndarray, optional): (num_params, N+1): Parameters for the system dynamics. Defaults to None.
+        
+        Returns:
+            np.ndarray: Predicted states over the prediction horizon.
+            np.ndarray: Optimal control inputs.
+        """
+        self.opti.set_value(self.X0, x0)
+        self.opti.set_value(self.X_ref, xref)
 
-        return x_sol, u_sol
+        # Only update parameters if they are provided
+        if p is not None:
+            if p.shape[0] != self.model.num_params:
+                raise ValueError(f"Expected {self.model.num_params} parameters, got {p.shape[0]}")
+            if p.shape[1] == 1:
+                p = ca.repmat(p, 1, self.config.N + 1)
+            elif p.shape[1] != self.config.N + 1:
+                raise ValueError(f"Expected {self.config.N + 1} columns for parameters, got {p.shape[1]}")
+
+            self.opti.set_value(self.P, p)
+            
+        try:
+            mpc_solution = self.opti.solve()
+        except Exception as e:
+            print(f"Solver failed: {e}")
+            raise(e)
+            
+        optimal_control = mpc_solution.value(self.U)
+        predicted_states = mpc_solution.value(self.X)
+        return predicted_states, optimal_control
