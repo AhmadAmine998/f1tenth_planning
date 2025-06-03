@@ -175,4 +175,9 @@ class Kinematic_NMPC_Planner(Controller):
         self.local_plan = self.ref_traj[:2].T
         self.control_solution = np.array(self.x_pred[:2, :]).T
 
-        return np.array(self.u_pred[:, 0]).flatten()
+        return np.array(self.u_pred[:, 0]).flatten(), {
+            "predicted_state": self.x_pred,
+            "predicted_control": self.u_pred,
+            "steering_angle": self.x_pred[2, 1],
+            "velocity": self.x_pred[3, 1],
+        }

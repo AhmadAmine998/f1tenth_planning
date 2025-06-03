@@ -182,3 +182,5 @@ compile_commands.json
 CTestTestfile.cmake
 _deps
 
+analysis_plots/
+benchmark_results*

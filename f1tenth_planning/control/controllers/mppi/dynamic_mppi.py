@@ -65,7 +65,7 @@ class Dynamic_MPPI_Planner(Controller):
         Args:
             e: The environment renderer instance used for drawing.
         """
-        if self.x_pred is not None:
+        if self.control_solution is not None:
             if self.mpc_solution_render is None:
                 self.mpc_solution_render = e.render_points(
                     self.control_solution, color=(128, 0, 0), size=4
@@ -80,7 +80,7 @@ class Dynamic_MPPI_Planner(Controller):
         Args:
             e: The environment renderer instance used for drawing.
         """
-        if self.ref_traj is not None:
+        if self.local_plan is not None:
             if self.local_plan_render is None:
                 self.local_plan_render = e.render_closed_lines(
                     self.local_plan, color=(0, 0, 128), size=4
@@ -151,11 +151,14 @@ class Dynamic_MPPI_Planner(Controller):
         self.u_pred = jnp_to_np(self.u_pred)
 
         self.local_plan = self.ref_traj[:2].T
-        self.control_solution = np.array(self.x_pred[:, :2])
+        self.control_solution = np.array(self.x_pred[:2].T)
         
-        return np.array(self.u_pred[0]).flatten() , {
+        return np.array(self.u_pred[:, 0].flatten()) , {
             "predicted_state": self.x_pred,
             "predicted_control": self.u_pred,
             "steering_angle": self.x_pred[2, 1],
             "velocity": self.x_pred[3, 1],
+            "cross_track_error": np.linalg.norm(
+                self.ref_traj[:2, 0] - self.x_pred[:2, 0]
+            ),
         }
